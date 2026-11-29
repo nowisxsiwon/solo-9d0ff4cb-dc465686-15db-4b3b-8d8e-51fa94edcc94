@@ -6,6 +6,8 @@
 - 后台抓取线程真正通过 HTTP 请求该地址；每轮（一次切换周期）最多一笔抓取在途；
 - 每次切换开启新一轮，旧抓取即使晚到，也会因轮次号不匹配被整体丢弃，
   既不能建立基线也不能改动告警；
+- 旧轮仍在途的抓取记录不受历史上限淘汰，必须保留到回包结束，随后在页面
+  标为“已丢弃（迟到回包）”；已结束的历史记录仍按 HISTORY_LIMIT 淘汰；
 - 用同一轮内相邻两个成功样本的计数增量计算错误率：
   失败增量 / 请求增量 > 5% 告警，<= 5% 解除；
 - 抓取失败 / 只有基线 / 无新增请求 => “待判断”，原告警状态保持不变。
@@ -54,6 +56,25 @@ _pending_fail = False
 _scrapes: dict[int, dict] = {}
 _scrape_seq = 0
 _logs: list[dict] = []
+
+
+def _evict_scrapes() -> None:
+    """按 HISTORY_LIMIT 淘汰已结束的历史抓取记录。
+
+    关键约束：状态为 in_flight 的记录（可能属于已被切换冻结的旧轮）绝不参与
+    淘汰——它的回包尚未结束，必须保留到 _finish_scrape 落账；否则迟到回包到达时
+    记录已不存在，只会被静默丢弃，界面上既看不到在途记录也看不到“已丢弃”。
+    因此仅在“已结束”的记录里按 id 淘汰最旧的，在途记录钉住，总条数可能短暂
+    超过 HISTORY_LIMIT（每笔在途记录最终都会结束并重新接受淘汰）。
+    调用方需持锁。
+    """
+    finished_ids = sorted(
+        sid for sid, sc in _scrapes.items() if sc["status"] != "in_flight"
+    )
+    excess = len(finished_ids) - HISTORY_LIMIT
+    for old_id in finished_ids[:max(0, excess)]:
+        _scrapes.pop(old_id, None)
+
 
 # 全局告警：只能被“当前轮里的有效判定样本”改变；待判断/失败/迟到回包都不动它
 _alarm_active = False
@@ -180,6 +201,8 @@ def _finish_scrape(scrape_id: int, round_id: int, ok: bool,
                 f"第 {round_id} 轮的抓取 #{scrape_id} 迟到（当前已到第 {_round_id} 轮），"
                 f"回包整体丢弃：基线与告警均不改动",
             )
+            # 记录此刻才结束，恢复历史上限淘汰（在途期间它被钉住保留）
+            _evict_scrapes()
             return
 
         # 回包属于当前轮，释放本轮在途槽位
@@ -189,60 +212,60 @@ def _finish_scrape(scrape_id: int, round_id: int, ok: bool,
             # 抓取失败：待判断，原告警照旧
             _round["verdict"] = "pending"
             _log("warn", f"抓取失败（{error}）：待判断，原告警状态保持不变")
-            return
-
-        label_inst = (parsed or {}).get("instance_label")
-        if label_inst and label_inst != _round["instance"]:
-            # 正常情况下同一轮内实例不会变化；记录标签不匹配，便于人工核对
-            _log("warn", f"回包实例标签为 {label_inst}，与本轮实例 {_round['instance']} 不一致")
-
-        sample = {
-            "requests_total": parsed["http_requests_total"],
-            "failures_total": parsed["http_failures_total"],
-            "scrape_id": scrape_id,
-        }
-
-        if _round["baseline"] is None:
-            # 首份成功样本只做基线，不参与判断
-            _round["baseline"] = sample
-            _round["last_sample"] = sample
-            _round["verdict"] = "pending"
-            _log("info", f"首份成功样本已记录为基线（请求 {sample['requests_total']} / "
-                         f"失败 {sample['failures_total']}）：本轮待判断，原告警照旧")
-            return
-
-        prev = _round["last_sample"]
-        d_req = sample["requests_total"] - prev["requests_total"]
-        d_fail = sample["failures_total"] - prev["failures_total"]
-
-        if d_req <= 0:
-            # 无新增请求：无法用增量判断
-            _round["last_sample"] = sample
-            _round["verdict"] = "pending"
-            _log("info", "相邻样本间无新增请求：待判断，原告警照旧")
-            return
-
-        rate = d_fail / d_req
-        _round["last_rate"] = rate
-        _round["last_sample"] = sample
-        if rate > RATE_THRESHOLD:
-            _round["verdict"] = "alarm"
-            changed = not _alarm_active
-            _alarm_active = True
-            _log(
-                "error",
-                f"错误率 {d_fail}/{d_req} = {rate:.2%} > 5%：告警"
-                + ("（状态切换：新增告警）" if changed else "（告警持续）"),
-            )
         else:
-            _round["verdict"] = "ok"
-            changed = _alarm_active
-            _alarm_active = False
-            _log(
-                "info",
-                f"错误率 {d_fail}/{d_req} = {rate:.2%} <= 5%：解除告警"
-                + ("（状态切换：告警解除）" if changed else "（本就无告警）"),
-            )
+            label_inst = (parsed or {}).get("instance_label")
+            if label_inst and label_inst != _round["instance"]:
+                # 正常情况下同一轮内实例不会变化；记录标签不匹配，便于人工核对
+                _log("warn", f"回包实例标签为 {label_inst}，与本轮实例 {_round['instance']} 不一致")
+
+            sample = {
+                "requests_total": parsed["http_requests_total"],
+                "failures_total": parsed["http_failures_total"],
+                "scrape_id": scrape_id,
+            }
+
+            if _round["baseline"] is None:
+                # 首份成功样本只做基线，不参与判断
+                _round["baseline"] = sample
+                _round["last_sample"] = sample
+                _round["verdict"] = "pending"
+                _log("info", f"首份成功样本已记录为基线（请求 {sample['requests_total']} / "
+                             f"失败 {sample['failures_total']}）：本轮待判断，原告警照旧")
+            else:
+                prev = _round["last_sample"]
+                d_req = sample["requests_total"] - prev["requests_total"]
+                d_fail = sample["failures_total"] - prev["failures_total"]
+
+                if d_req <= 0:
+                    # 无新增请求：无法用增量判断
+                    _round["last_sample"] = sample
+                    _round["verdict"] = "pending"
+                    _log("info", "相邻样本间无新增请求：待判断，原告警照旧")
+                else:
+                    rate = d_fail / d_req
+                    _round["last_rate"] = rate
+                    _round["last_sample"] = sample
+                    if rate > RATE_THRESHOLD:
+                        _round["verdict"] = "alarm"
+                        changed = not _alarm_active
+                        _alarm_active = True
+                        _log(
+                            "error",
+                            f"错误率 {d_fail}/{d_req} = {rate:.2%} > 5%：告警"
+                            + ("（状态切换：新增告警）" if changed else "（告警持续）"),
+                        )
+                    else:
+                        _round["verdict"] = "ok"
+                        changed = _alarm_active
+                        _alarm_active = False
+                        _log(
+                            "info",
+                            f"错误率 {d_fail}/{d_req} = {rate:.2%} <= 5%：解除告警"
+                            + ("（状态切换：告警解除）" if changed else "（本就无告警）"),
+                        )
+
+        # 回包已落账，记录不再在途，按历史上限重新淘汰
+        _evict_scrapes()
 
 
 def _scrape_worker(scrape_id: int, round_id: int):
@@ -291,10 +314,8 @@ def api_scrape():
         }
         _scrapes[scrape_id] = record
         _round["in_flight_id"] = scrape_id
-        # 只保留最近 HISTORY_LIMIT 条
-        if len(_scrapes) > HISTORY_LIMIT:
-            for old_id in sorted(_scrapes)[: len(_scrapes) - HISTORY_LIMIT]:
-                _scrapes.pop(old_id, None)
+        # 已结束的历史记录按上限淘汰；在途记录（含旧轮在途）钉住不淘汰
+        _evict_scrapes()
         _log("info", f"第 {round_id} 轮发起抓取 #{scrape_id}（目标实例 {_round['instance']}）")
 
     threading.Thread(
